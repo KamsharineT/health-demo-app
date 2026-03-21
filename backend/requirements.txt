@@ -1,0 +1,9 @@
+djangorestframework == 3.16.1
+Django == 6.0.3
+django-redis == 6.0.0
+redis == 7.3.0
+djangorestframework-simplejwt == 5.5.1
+python-dotenv == 1.2.2
+boto3 == 1.42.70
+gunicorn == 23.0.0
+django-cors-headers == 4.7.0
