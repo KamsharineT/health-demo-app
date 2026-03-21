@@ -1,0 +1,287 @@
+name: Synapxe CI/CD
+
+on:
+  push:
+    branches: [main, dev]
+  workflow_dispatch: {}
+
+env:
+  BACKEND_IMAGE: ghcr.io/${{ github.repository }}/synapxe-backend
+  FRONTEND_IMAGE: ghcr.io/${{ github.repository }}/synapxe-frontend
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────────── #
+  # DEV: Lint → Unit Tests → Build → Docker image push
+  # ─────────────────────────────────────────────────────────────────────────── #
+  dev:
+    name: Dev - Lint, Tests, Build, Docker
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: my-frontend/package-lock.json
+
+      - name: Install backend dependencies
+        run: |
+          cd backend
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install --upgrade pip
+          pip install -r requirements.txt pytest pytest-django flake8
+
+      - name: Lint backend
+        run: |
+          cd backend
+          source .venv/bin/activate
+          flake8 .
+
+      - name: Run backend unit tests
+        run: |
+          cd backend
+          source .venv/bin/activate
+          DJANGO_SETTINGS_MODULE=demo.settings pytest -q --junitxml=pytest-report.xml
+        env:
+          DJANGO_SECRET_KEY: ci-unit-test-key
+
+      - name: Upload backend test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-unit-test-report
+          path: backend/pytest-report.xml
+
+      - name: Install frontend dependencies
+        run: cd my-frontend && npm ci
+
+      - name: Audit frontend dependencies
+        run: cd my-frontend && npm audit --audit-level=high
+
+      - name: Lint frontend
+        run: cd my-frontend && npm run lint
+
+      - name: Run frontend unit tests
+        run: |
+          cd my-frontend
+          npm test -- --watchAll=false --ci --reporters=default --reporters=jest-junit
+        env:
+          JEST_JUNIT_OUTPUT_DIR: .
+          JEST_JUNIT_OUTPUT_NAME: jest-report.xml
+
+      - name: Upload frontend test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-unit-test-report
+          path: my-frontend/jest-report.xml
+
+      - name: Build frontend artifact
+        run: cd my-frontend && npm run build
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log into GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          push: true
+          tags: |
+            ${{ env.BACKEND_IMAGE }}:${{ github.sha }}
+            ${{ env.BACKEND_IMAGE }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./my-frontend
+          push: true
+          tags: |
+            ${{ env.FRONTEND_IMAGE }}:${{ github.sha }}
+            ${{ env.FRONTEND_IMAGE }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Scan backend image for vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.BACKEND_IMAGE }}:${{ github.sha }}
+          format: table
+          exit-code: "1"
+          severity: CRITICAL
+
+      - name: Scan frontend image for vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.FRONTEND_IMAGE }}:${{ github.sha }}
+          format: table
+          exit-code: "1"
+          severity: CRITICAL
+
+  # ─────────────────────────────────────────────────────────────────────────── #
+  # QA: Spin up full stack → integration tests → smoke tests → tear down
+  # ─────────────────────────────────────────────────────────────────────────── #
+  qa:
+    name: QA - Compose Stack and Integration Tests
+    runs-on: ubuntu-latest
+    needs: dev
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start stack
+        run: docker compose -f docker-compose.ci.yml up -d --build
+        env:
+          DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY || 'ci-qa-secret-key' }}
+
+      - name: Wait for backend to be healthy
+        run: |
+          for i in {1..30}; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8000/health/ || echo "000")
+            if [ "$STATUS" -lt 500 ] && [ "$STATUS" -ne 000 ]; then
+              echo "Backend up (HTTP $STATUS)"
+              break
+            fi
+            echo "Waiting... ($i/30)"
+            sleep 5
+          done
+          [ "$STATUS" -lt 500 ] || (echo "Backend never became healthy" && exit 1)
+
+      - name: Set up Python for integration tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install integration test dependencies
+        run: |
+          cd backend
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install --upgrade pip
+          pip install pytest pytest-django
+
+      - name: Run backend integration tests
+        run: |
+          cd backend
+          source .venv/bin/activate
+          BASE_URL=http://localhost:8000 pytest tests/integration -v --junitxml=integration-report.xml
+
+      - name: Upload integration test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-test-report
+          path: backend/integration-report.xml
+
+      - name: Smoke test frontend (curl)
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/)
+          echo "Frontend returned HTTP $STATUS"
+          [ "$STATUS" -eq 200 ] || exit 1
+
+      - name: Tear down stack
+        if: always()
+        run: docker compose -f docker-compose.ci.yml down -v
+
+  # ─────────────────────────────────────────────────────────────────────────── #
+  # STAGE: Deploy automatically after QA passes (main branch only)
+  # ─────────────────────────────────────────────────────────────────────────── #
+  stage:
+    name: Stage - Deploy
+    runs-on: ubuntu-latest
+    needs: qa
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Option A: deploy to a local VM via SSH
+      - name: Deploy to VM via SSH (Option A)
+        if: ${{ secrets.STAGE_DEPLOYMENT == 'local' }}
+        run: |
+          scp docker-compose.stage.yml \
+            ${{ secrets.STAGE_SSH_USER }}@${{ secrets.STAGE_HOST }}:/home/${{ secrets.STAGE_SSH_USER }}/synapxe/
+          ssh ${{ secrets.STAGE_SSH_USER }}@${{ secrets.STAGE_HOST }} \
+            "cd synapxe && \
+             export BACKEND_IMAGE=${{ env.BACKEND_IMAGE }}:${{ github.sha }} && \
+             export FRONTEND_IMAGE=${{ env.FRONTEND_IMAGE }}:${{ github.sha }} && \
+             docker compose -f docker-compose.stage.yml pull && \
+             docker compose -f docker-compose.stage.yml up -d"
+
+      # Option B: deploy to AWS ECS Fargate
+      - name: Configure AWS credentials (Option B)
+        if: ${{ secrets.STAGE_DEPLOYMENT == 'aws' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Push image to ECR and update ECS service (Option B)
+        if: ${{ secrets.STAGE_DEPLOYMENT == 'aws' }}
+        run: |
+          # Re-tag and push the GHCR image to ECR
+          aws ecr get-login-password --region ${{ secrets.AWS_REGION }} | \
+            docker login --username AWS --password-stdin ${{ secrets.AWS_ECR_URL }}
+
+          docker pull ${{ env.BACKEND_IMAGE }}:${{ github.sha }}
+          docker tag  ${{ env.BACKEND_IMAGE }}:${{ github.sha }} \
+                      ${{ secrets.AWS_ECR_URL }}:${{ github.sha }}
+          docker push ${{ secrets.AWS_ECR_URL }}:${{ github.sha }}
+
+          # Get current task definition and update the image URI
+          TASK_DEF=$(aws ecs describe-task-definition \
+            --task-definition synapxe-app \
+            --query 'taskDefinition' \
+            --output json)
+
+          NEW_TASK_DEF=$(echo "$TASK_DEF" | python3 -c "
+          import json, sys
+          td = json.load(sys.stdin)
+          td['containerDefinitions'][0]['image'] = '${{ secrets.AWS_ECR_URL }}:${{ github.sha }}'
+          for key in ['taskDefinitionArn','revision','status','requiresAttributes',
+                      'compatibilities','registeredAt','registeredBy']:
+              td.pop(key, None)
+          print(json.dumps(td))
+          ")
+
+          NEW_ARN=$(aws ecs register-task-definition \
+            --cli-input-json "$NEW_TASK_DEF" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          aws ecs update-service \
+            --cluster synapxe-cluster \
+            --service synapxe-app-service \
+            --task-definition "$NEW_ARN" \
+            --force-new-deployment
+
+          # Wait for service to stabilise (up to 5 minutes)
+          aws ecs wait services-stable \
+            --cluster synapxe-cluster \
+            --services synapxe-app-service
+
+      - name: Smoke test stage URL
+        run: |
+          URL="${{ secrets.STAGE_URL || 'http://localhost:8000' }}"
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${URL}/health/")
+          echo "Stage smoke test: HTTP $STATUS at ${URL}/health/"
+          [ "$STATUS" -lt 500 ] || exit 1
